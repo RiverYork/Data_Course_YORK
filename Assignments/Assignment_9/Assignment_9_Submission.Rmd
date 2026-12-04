@@ -1,0 +1,224 @@
+---
+title: "Assignment 9: Predictors of Graduate School Admission"
+author: "River York"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=FALSE, fig.align="center")
+library(tidyverse)
+library(broom)
+library(knitr)
+```
+
+# Research question
+
+This analysis asks whether GRE score, undergraduate GPA, and undergraduate institution rank predict graduate-school admission. Because admission is coded as either 1 (admitted) or 0 (not admitted), logistic regression with a binomial error distribution is appropriate.
+
+# 1. Load and clean the data
+
+```{r load-data}
+admissions_raw <- read.csv("GradSchool_Admissions.csv", check.names=FALSE)
+
+names(admissions_raw)
+glimpse(admissions_raw)
+head(admissions_raw)
+```
+
+```{r clean-data}
+admissions <- admissions_raw %>%
+  rename_with(tolower) %>%
+  rename_with(~str_replace_all(.x, "[^a-z0-9]+", "_")) %>%
+  transmute(
+    admit = as.integer(admit),
+    gre = as.numeric(gre),
+    gpa = as.numeric(gpa),
+    rank = factor(rank, levels=c(1, 2, 3, 4),
+                  labels=c("I", "II", "III", "IV"))
+  ) %>%
+  drop_na()
+
+stopifnot(all(admissions$admit %in% c(0, 1)))
+
+glimpse(admissions)
+summary(admissions)
+```
+
+# 2. Explore the data
+
+```{r descriptive-statistics}
+admissions %>%
+  summarise(
+    applicants = n(),
+    admitted = sum(admit),
+    not_admitted = sum(admit == 0),
+    admission_rate = mean(admit),
+    mean_GRE = mean(gre),
+    mean_GPA = mean(gpa)
+  ) %>%
+  kable(digits=3, caption="Overall descriptive statistics")
+
+admissions %>%
+  group_by(rank) %>%
+  summarise(
+    applicants=n(),
+    admitted=sum(admit),
+    admission_rate=mean(admit),
+    mean_GRE=mean(gre),
+    mean_GPA=mean(gpa),
+    .groups="drop"
+  ) %>%
+  kable(digits=3, caption="Admission summaries by undergraduate rank")
+```
+
+```{r admission-rate-plot, fig.width=7, fig.height=5}
+admissions %>%
+  group_by(rank) %>%
+  summarise(admission_rate=mean(admit), .groups="drop") %>%
+  ggplot(aes(rank, admission_rate, fill=rank)) +
+  geom_col(width=0.7, show.legend=FALSE) +
+  scale_y_continuous(labels=scales::percent_format(accuracy=1), limits=c(0, 1)) +
+  labs(x="Undergraduate institution rank", y="Admission rate",
+       title="Graduate admission rate by undergraduate institution rank") +
+  theme_minimal(base_size=12)
+```
+
+```{r gre-gpa-plot, fig.width=8, fig.height=6}
+ggplot(admissions, aes(gre, gpa, color=factor(admit))) +
+  geom_point(alpha=0.65, size=2) +
+  facet_wrap(~rank) +
+  scale_color_manual(values=c("0"="#D95F02", "1"="#1B9E77"),
+                     labels=c("Not admitted", "Admitted")) +
+  labs(x="GRE score", y="GPA", color="Outcome",
+       title="GRE and GPA by admission outcome and institution rank") +
+  theme_minimal(base_size=12)
+```
+
+# 3. Candidate logistic-regression models
+
+I compared models of increasing complexity. The null model contains no predictors. The additive model includes GRE, GPA, and rank. The interaction model tests whether the GRE and GPA associations depend on institution rank.
+
+```{r candidate-models}
+mod_null <- glm(admit ~ 1, data=admissions, family=binomial)
+mod_gre <- glm(admit ~ gre, data=admissions, family=binomial)
+mod_gpa <- glm(admit ~ gpa, data=admissions, family=binomial)
+mod_rank <- glm(admit ~ rank, data=admissions, family=binomial)
+mod_additive <- glm(admit ~ gre + gpa + rank,
+                    data=admissions, family=binomial)
+mod_interaction <- glm(admit ~ (gre + gpa) * rank,
+                       data=admissions, family=binomial)
+```
+
+## Model comparison
+
+Lower AIC indicates a better balance between model fit and complexity. The likelihood-ratio tests ask whether each more complex model improves significantly on a simpler model.
+
+```{r model-comparison}
+model_table <- tibble(
+  model=c("Null", "GRE", "GPA", "Rank", "Additive", "Interactions"),
+  AIC=c(AIC(mod_null), AIC(mod_gre), AIC(mod_gpa), AIC(mod_rank),
+        AIC(mod_additive), AIC(mod_interaction)),
+  BIC=c(BIC(mod_null), BIC(mod_gre), BIC(mod_gpa), BIC(mod_rank),
+        BIC(mod_additive), BIC(mod_interaction))
+) %>% arrange(AIC)
+
+model_table %>% kable(digits=2, caption="Comparison of candidate models")
+
+anova(mod_null, mod_additive, test="Chisq")
+anova(mod_additive, mod_interaction, test="Chisq")
+```
+
+The additive model is retained when it improves substantially on the null model and the interaction model does not provide enough improvement to justify its extra parameters. This favors a simpler and more interpretable model.
+
+# 4. Final model
+
+```{r final-model}
+final_model <- mod_additive
+summary(final_model)
+
+tidy(final_model, conf.int=TRUE, exponentiate=TRUE) %>%
+  mutate(across(where(is.numeric), ~round(.x, 3))) %>%
+  kable(caption="Final logistic model as odds ratios")
+```
+
+In the odds-ratio table, values above 1 indicate increased admission odds and values below 1 indicate decreased admission odds. Rank I is the reference category, so the coefficients for ranks II-IV compare each group with applicants from top-tier undergraduate institutions.
+
+# 5. Model diagnostics and predictive performance
+
+```{r predictions}
+admissions_predictions <- admissions %>%
+  mutate(
+    predicted_probability=predict(final_model, type="response"),
+    predicted_class=if_else(predicted_probability >= 0.50, 1L, 0L)
+  )
+
+confusion_matrix <- table(
+  Observed=admissions_predictions$admit,
+  Predicted=admissions_predictions$predicted_class
+)
+confusion_matrix
+
+accuracy <- mean(admissions_predictions$admit == admissions_predictions$predicted_class)
+accuracy
+```
+
+```{r binned-calibration, fig.width=7, fig.height=5}
+admissions_predictions %>%
+  mutate(probability_group=ntile(predicted_probability, 10)) %>%
+  group_by(probability_group) %>%
+  summarise(
+    predicted=mean(predicted_probability),
+    observed=mean(admit),
+    n=n(),
+    .groups="drop"
+  ) %>%
+  ggplot(aes(predicted, observed, size=n)) +
+  geom_abline(slope=1, intercept=0, linetype="dashed", color="gray40") +
+  geom_point(color="#2C7FB8") +
+  coord_equal(xlim=c(0,1), ylim=c(0,1)) +
+  labs(x="Mean predicted admission probability",
+       y="Observed admission proportion",
+       title="Calibration of the final logistic model") +
+  theme_minimal(base_size=12)
+```
+
+```{r probability-figure, fig.width=8, fig.height=6}
+prediction_grid <- expand_grid(
+  gre=seq(min(admissions$gre), max(admissions$gre), length.out=100),
+  gpa=median(admissions$gpa),
+  rank=levels(admissions$rank)
+) %>%
+  mutate(predicted_probability=predict(final_model, newdata=., type="response"))
+
+ggplot(prediction_grid, aes(gre, predicted_probability, color=rank)) +
+  geom_line(linewidth=1) +
+  scale_y_continuous(labels=scales::percent_format(accuracy=1), limits=c(0,1)) +
+  labs(x="GRE score", y="Predicted probability of admission", color="Rank",
+       title="Predicted admission probability across GRE scores",
+       subtitle=paste("GPA held at the sample median:",
+                      round(median(admissions$gpa), 2))) +
+  theme_minimal(base_size=12)
+```
+
+# 6. Conclusions
+
+The dataset contains 400 applicants, of whom 127 (31.8%) were admitted. The observed admission rate declined across institution ranks: 54.1% for rank I, 35.8% for rank II, 23.1% for rank III, and 17.9% for rank IV.
+
+The additive model was clearly better than the null model (likelihood-ratio test: chi-square = 41.46, df = 5, p < 0.001) and had the lowest AIC among the candidate models (AIC = 470.52). Adding GRE-by-rank and GPA-by-rank interactions did not improve fit (chi-square = 0.79, df = 6, p = 0.992), so the simpler additive model was retained.
+
+After controlling for the other predictors, GRE, GPA, and undergraduate rank were each significant predictors of admission. A one-point increase in GPA multiplied the admission odds by about 2.23 (95% CI: 1.17 to 4.28; p = 0.015). The GRE odds ratio was 1.002 per point (p = 0.038), which is easier to interpret over 100 points: a 100-point GRE increase corresponds to approximately `r round(exp(coef(final_model)["gre"] * 100), 2)` times the admission odds, holding GPA and rank constant.
+
+Compared with rank I, applicants from rank II schools had about 0.51 times the odds of admission (p = 0.033), rank III applicants had about 0.26 times the odds (p < 0.001), and rank IV applicants had about 0.21 times the odds (p < 0.001). At a 0.50 classification threshold, the model correctly classified 71.0% of applicants, although accuracy should be interpreted cautiously because the outcome is imbalanced and most applicants were not admitted.
+
+These results describe associations rather than causation. The data do not include letters of recommendation, research experience, statement quality, program selectivity, or other factors that may affect admissions decisions.
+
+# 7. Reproducibility information
+
+```{r session-information}
+sessionInfo()
+```
